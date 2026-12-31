@@ -1,5 +1,8 @@
 # Builds the all-in-one Windows bundle in dist\Itsaplan (run on windows-latest).
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+function Step($name) { Write-Host "::group::$name" }
+function Check($name) { if ($LASTEXITCODE -ne 0) { throw "$name failed with exit code $LASTEXITCODE" } }
 $root = Split-Path $PSScriptRoot -Parent
 $stage = Join-Path $root 'dist\Itsaplan'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
@@ -13,22 +16,31 @@ $PgVersion = '17.7-1'
 function Fetch($url, $out) { Write-Host "download $url"; Invoke-WebRequest $url -OutFile $out }
 
 # 1) Install deps and build the web app (standalone output).
+Step 'install dependencies'
 Push-Location $root
-bun install --frozen-lockfile
-Push-Location apps\web; bun run build; Pop-Location
+bun install --frozen-lockfile; Check 'bun install'
+Step 'build web'
+$env:NEXT_TELEMETRY_DISABLED = '1'
+Push-Location apps\web; bun run build; Check 'web build'; Pop-Location
 Pop-Location
+Write-Host '::endgroup::'
 
 # 2) Stage app source + production node_modules.
 $exclude = @('.git', 'dist', 'node_modules', '.next', 'charts', 'docs')
 robocopy $root $stage /E /XD ($exclude | ForEach-Object { Join-Path $root $_ }) /XF '*.md' | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed $LASTEXITCODE" }
+Step 'stage production dependencies'
 Push-Location $stage
-bun install --frozen-lockfile --production
+bun install --frozen-lockfile --production; Check 'production bun install'
 Pop-Location
+Write-Host '::endgroup::'
 # Web standalone (server.js + traced node_modules + static + public)
 robocopy (Join-Path $root 'apps\web\.next\standalone') $stage /E | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "standalone robocopy failed $LASTEXITCODE" }
 robocopy (Join-Path $root 'apps\web\.next\static') (Join-Path $stage 'apps\web\.next\static') /E | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "static robocopy failed $LASTEXITCODE" }
 robocopy (Join-Path $root 'apps\web\public') (Join-Path $stage 'apps\web\public') /E | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "public robocopy failed $LASTEXITCODE" }
 
 # 3) Runtimes: bun.exe + node.exe
 $tmp = Join-Path $root 'dist\tmp'; New-Item -ItemType Directory -Force $tmp, (Join-Path $stage 'runtime') | Out-Null
