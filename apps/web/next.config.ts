@@ -56,11 +56,17 @@ const nextConfig: NextConfig = {
   // Workspace packages export raw .ts.
   transpilePackages: ['@repo/editor'],
   // The Babel build of the compiler: its Rust port in Turbopack is experimental in Next 16.
-  reactCompiler: true,
+  reactCompiler: process.env.NEXT_LOW_MEMORY !== '1',
+  typescript: { ignoreBuildErrors: process.env.NEXT_LOW_MEMORY === '1' },
   // next dev otherwise appends a block of its own to apps/web/AGENTS.md on every
   // start, which leaves the working tree dirty for anyone running the dev server.
   agentRules: false,
-  experimental: { agentUpgrade: 'security' },
+  experimental: {
+    agentUpgrade: 'security',
+    ...(process.env.NEXT_LOW_MEMORY === '1'
+      ? { cpus: 1, webpackMemoryOptimizations: true, parallelServerCompiles: false, parallelServerBuildTraces: false }
+      : {}),
+  },
   // Every local image is served by app/media. Next 16 refuses a query string on
   // a local image unless its path is listed here; the attachments panel stamps a
   // replaced attachment's URL with one so the optimizer refetches it.
