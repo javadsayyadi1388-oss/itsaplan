@@ -48,31 +48,35 @@ Step 'install dependencies'
 Push-Location $root
 bun install --frozen-lockfile; Check 'bun install'
 Write-Host '::endgroup::'
-Step 'build web'
-$env:NEXT_TELEMETRY_DISABLED = '1'
-# The web build is memory-heavy; low-memory mode (apps/web/next.config.ts) turns
-# off the React compiler and parallel compiles so it fits the runner. Those
-# knobs are webpack-only, and Next 16 builds with Turbopack by default, which
-# ignores them and uses far more memory on Windows. Force webpack, run Next
-# under Node directly (so NODE_OPTIONS applies and no bun shim is involved),
-# and cap the heap below the runner's RAM so workers keep headroom.
-$env:NEXT_LOW_MEMORY = '1'
-$env:NODE_OPTIONS = '--max-old-space-size=6144'
-$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
-if ($os) { Write-Host "free RAM: $([math]::Round($os.FreePhysicalMemory / 1MB, 1)) GB of $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1)) GB" }
-$node = (Get-Command node -ErrorAction SilentlyContinue).Source
-if (-not $node) { throw 'node.exe not found on PATH (windows-latest preinstalls it; add actions/setup-node to the workflow)' }
-Write-Host "node: $node $(& $node --version)"
-$nextBin = @("$root\apps\web\node_modules\next\dist\bin\next", "$root\node_modules\next\dist\bin\next") |
-  Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $nextBin) { throw 'next/dist/bin/next not found after bun install' }
-Push-Location apps\web
-& $node $nextBin build --webpack *> "$root\web-build.log"
-$code = $LASTEXITCODE
-Get-Content "$root\web-build.log" -Tail 60
-Pop-Location
-if ($code -ne 0) { $tail = (Get-Content "$root\web-build.log" -Tail 15) -join ' | '; throw "web build failed $code :: $tail" }
-if (-not (Test-Path "$root\apps\web\.next\standalone")) { throw 'web build reported success but .next\standalone is missing' }
+Step 'fetch official web image'
+# Building Next on the Windows runner OOM-kills repeatedly (Turbopack and
+# webpack alike). Use the official prebuilt web image instead: download its
+# layers from GHCR, verify digests, and stage its standalone output.
+$webTmp = Join-Path $root 'dist\webimage'; New-Item -ItemType Directory -Force $webTmp | Out-Null
+$tok = (Invoke-RestMethod 'https://ghcr.io/token?service=ghcr.io&scope=repository:croffasia/itsaplan-web:pull').token
+$hdr = @{ Authorization = "Bearer $tok"; Accept = 'application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json' }
+$index = Invoke-RestMethod 'https://ghcr.io/v2/croffasia/itsaplan-web/manifests/latest' -Headers $hdr
+$amd = $index.manifests | Where-Object { $_.platform.architecture -eq 'amd64' -and $_.platform.os -eq 'linux' } | Select-Object -First 1
+if (-not $amd) { throw 'amd64 manifest not found in itsaplan-web index' }
+Write-Host "web image manifest: $($amd.digest)"
+$manifest = Invoke-RestMethod "https://ghcr.io/v2/croffasia/itsaplan-web/manifests/$($amd.digest)" -Headers $hdr
+foreach ($layer in $manifest.layers) {
+  $blob = Join-Path $webTmp 'layer.tar.gz'
+  Invoke-WebRequest "https://ghcr.io/v2/croffasia/itsaplan-web/blobs/$($layer.digest)" -Headers @{ Authorization = "Bearer $tok" } -OutFile $blob
+  $hash = 'sha256:' + (Get-FileHash $blob -Algorithm SHA256).Hash.ToLower()
+  if ($hash -ne $layer.digest) { throw "layer digest mismatch: $hash vs $($layer.digest)" }
+  tar.exe -xzf $blob -C $webTmp 2>$null
+  Remove-Item $blob -Force
+}
+$serverJs = Get-ChildItem $webTmp -Recurse -Filter 'server.js' | Where-Object { $_.FullName -match 'apps[\\/]web[\\/]server\.js$' } | Select-Object -First 1
+if (-not $serverJs) { throw 'apps/web/server.js not found in web image' }
+$webRoot = Split-Path (Split-Path (Split-Path $serverJs.FullName -Parent) -Parent) -Parent
+Write-Host "web standalone root: $webRoot"
+$standalone = Join-Path $root 'apps\web\.next\standalone'
+New-Item -ItemType Directory -Force $standalone | Out-Null
+robocopy $webRoot $standalone /E /XD usr lib64 bin sbin etc var proc sys dev | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "web image robocopy failed $LASTEXITCODE" }
+if (-not (Test-Path "$standalone\apps\web\server.js")) { throw 'standalone server.js missing after copy' }
 Pop-Location
 Write-Host '::endgroup::'
 
@@ -89,10 +93,8 @@ Write-Host '::endgroup::'
 # Web standalone (server.js + traced node_modules + static + public)
 robocopy (Join-Path $root 'apps\web\.next\standalone') $stage /E | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "standalone robocopy failed $LASTEXITCODE" }
-robocopy (Join-Path $root 'apps\web\.next\static') (Join-Path $stage 'apps\web\.next\static') /E | Out-Null
-if ($LASTEXITCODE -ge 8) { throw "static robocopy failed $LASTEXITCODE" }
-robocopy (Join-Path $root 'apps\web\public') (Join-Path $stage 'apps\web\public') /E | Out-Null
-if ($LASTEXITCODE -ge 8) { throw "public robocopy failed $LASTEXITCODE" }
+if (Test-Path (Join-Path $root 'apps\web\.next\static')) { robocopy (Join-Path $root 'apps\web\.next\static') (Join-Path $stage 'apps\web\.next\static') /E | Out-Null; if ($LASTEXITCODE -ge 8) { throw "static robocopy failed $LASTEXITCODE" } }
+if (Test-Path (Join-Path $root 'apps\web\public')) { robocopy (Join-Path $root 'apps\web\public') (Join-Path $stage 'apps\web\public') /E | Out-Null; if ($LASTEXITCODE -ge 8) { throw "public robocopy failed $LASTEXITCODE" } }
 
 # 3) Runtimes: bun.exe + node.exe
 $tmp = Join-Path $root 'dist\tmp'; New-Item -ItemType Directory -Force $tmp, (Join-Path $stage 'runtime') | Out-Null
